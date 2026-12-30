@@ -91,6 +91,44 @@ Tokens and keys are sent only to their own host, and are never refreshed, writte
 
 Optional: where Omarchy usage records exist (`$XDG_STATE_HOME/omarchy/agents/usage/<id>.json`, default `~/.local/state/...`), they are read first. Without them the weekly token total is counted from Claude Code and pi/omp session files.
 
+## Customization
+
+Optional file `settings.json` in the [state directory](#state), for example `%LOCALAPPDATA%\herdr-monitor\settings.json`. Changes apply within about 5 seconds, without a reload. A missing or unreadable file, and any invalid value, falls back to the default silently. Every key is optional; these are the defaults:
+
+```json
+{
+  "colors": {
+    "normal": "accent",
+    "warning": "ansi3",
+    "critical": "ansi1"
+  },
+  "wkOpacity": 0.55,
+  "thresholds": {
+    "sysWarn": 85,
+    "sysCrit": 95,
+    "usageCrit": 90,
+    "usageWarnNull": 70,
+    "usageWarnMin": 50,
+    "usageAhead": 10
+  },
+  "style": "ring",
+  "compact": null
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `colors.normal`, `.warning`, `.critical` | `#rrggbb`, or a theme token: `accent`, `foreground`, `background`, `muted`, `dim`, `border`, `surface`, `hover`, `ansi0`..`ansi15`. `normal` colors bars and rings; percent texts at normal level keep the theme's text colors. |
+| `wkOpacity` | 0 to 1: opacity of the weekly ring or bar at normal level. |
+| `thresholds.sysWarn`, `.sysCrit` | CPU, RAM and VRAM percent for warning and critical. |
+| `thresholds.usageCrit` | Used percent of a usage window that is critical. |
+| `thresholds.usageWarnNull` | Used percent that warns when the window has no reset time. |
+| `thresholds.usageWarnMin`, `.usageAhead` | With a reset time: warn when used is at least `usageWarnMin` and more than `usageAhead` points ahead of the elapsed share of the window. |
+| `style` | `"ring"`, or `"bar"` for two bars per provider in the sidebar (the folded rail keeps rings). |
+| `compact` | `null` (by sidebar width), `"narrow"` or `"rail"`. A sidebar folded below 160 px is always a rail. |
+
+Numbers out of range are clamped to 0..100 (`wkOpacity`: 0..1).
+
 ## Collector CLI
 
 ```sh
@@ -98,7 +136,7 @@ node mods/monitor/collect.mjs <mode> [--refresh]
 node mods/monitor/collect.mjs add|remove <id>
 ```
 
-`<mode>` is `system`, a provider id, `agy-extra` (needs an Omarchy `agy` record), `omarchy` (week's tokens and extra agents) or `providers`. `add` and `remove` accept `codex` and `openrouter`.
+`<mode>` is `system`, `settings` (the effective settings), a provider id, `agy-extra` (needs an Omarchy `agy` record), `omarchy` (week's tokens and extra agents) or `providers`. `add` and `remove` accept `codex` and `openrouter`.
 
 Prints one JSON object. Exit code 1: the source gave no result. Exit code 2: unknown mode or id.
 
@@ -109,6 +147,7 @@ Directory: `$XDG_STATE_HOME/herdr-monitor/`; otherwise `%LOCALAPPDATA%\herdr-mon
 | File | Content |
 |---|---|
 | `providers.json` | added provider ids |
+| `settings.json` | optional user settings (see Customization), written by you |
 | `claude-limits.json` | last Claude limits |
 | `tokens.json` | session token count cache |
 

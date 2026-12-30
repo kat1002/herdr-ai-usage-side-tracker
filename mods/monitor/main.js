@@ -4,9 +4,10 @@ import { View, div, Background, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { appHome, checking, exec, layout, props, run, theme, window } from "herdr";
 import {
-  WINDOW_MS, ageText, agoText, applyResult, arcEnds, bytesToGb, cpuPercent, elapsed, emptySource, gbText, mergePools,
-  otherText, parseJson, percentText, pickWindow, poolName, resetClock, ringGeometry, ringPoint, ringSize, shortReset,
-  systemLevel, systemTip, tier, tokenText, unusedPool, usageLevel, usageTip,
+  DEFAULT_SETTINGS, WINDOW_MS, ageText, agoText, applyResult, arcEnds, bytesToGb, cpuPercent, elapsed, emptySource,
+  gbText, levelColor, mergePools, otherText, parseJson, percentText, pickWindow, poolName, resetClock, ringGeometry,
+  ringPoint, ringSize, sanitizeSettings, shortReset, systemLevel, systemTip, tier, tokenText, unusedPool, usageLevel,
+  usageTip,
 } from "./logic.js";
 
 const SYSTEM_MS = 5000;
@@ -34,8 +35,6 @@ function tickPath({ mid, tick, tickStroke }, r, fraction) {
     .move_to(...ringPoint(mid, r - tick, fraction)).line_to(...ringPoint(mid, r + tick, fraction)).build();
 }
 
-const levelColor = (t, level, normal) => (level === "critical" ? t.ansi1 : level === "warning" ? t.ansi3 : normal);
-
 // Module state is shared by every copy, so whichever ticks first polls and all of them read it.
 const job = (mode, interval, timeout) => ({ mode, interval, timeout, startedAt: 0, busyUntil: 0 });
 const BUILTIN_MODES = new Set(["system", "omp", "claude", "agy", "agy-extra", "omarchy", "providers"]);
@@ -48,6 +47,7 @@ const store = {
   rev: 0,
   picking: false,
   providers: [],
+  settings: DEFAULT_SETTINGS,
   cpuSample: null,
   cpu: emptySource(), ram: emptySource(), vram: emptySource(),
   omp: emptySource(), claude: emptySource(), agy: emptySource(), "agy-extra": emptySource(), omarchy: emptySource(),
@@ -87,6 +87,7 @@ function record(mode, out) {
     store.cpu = out ? (pct === null ? { ...store.cpu, ok: true } : applyResult(store.cpu, pct, now)) : applyResult(store.cpu, null, now);
     store.ram = applyResult(store.ram, out?.ram, now);
     store.vram = applyResult(store.vram, out?.gpu, now);
+    if (out) store.settings = sanitizeSettings(out.settings);
   } else {
     const usable = mode === "omarchy" ? out?.agents : out?.pools;
     store[mode] = applyResult(store[mode] ?? emptySource(), usable ? out : null, now);
@@ -221,11 +222,12 @@ export default class Monitor extends View {
     return this.section("monitor-system").flex().flex_row().items_center().gap(narrow ? 6 : 12).px(narrow ? 6 : 16)
       .children(this.systemValues().map((r) => {
         const pct = r.source.ok ? r.pct : null;
-        const color = levelColor(t, systemLevel(pct), t.accent);
+        const level = systemLevel(pct, store.settings);
+        const color = levelColor(t, level, store.settings);
         return v_flex().flex_1().min_w(0).gap(4)
           .child(h_flex().justify_between().items_center().text_size(narrow ? 9.5 : 11.5)
             .child(div().text_color(t.dim).child(r.label))
-            .child(div().text_color(pct === null ? t.dim : levelColor(t, systemLevel(pct), t.foreground))
+            .child(div().text_color(pct === null ? t.dim : levelColor(t, level, store.settings, t.foreground))
               .child(pct === null ? "–" : percentText(pct))))
           .child(this.bar(t, pct, color));
       }));
@@ -262,22 +264,45 @@ export default class Monitor extends View {
     for (const key of RINGS) {
       const w = windows[key];
       if (!w) continue;
-      // A monthly or spend limit is not a week long: no tick, no pace warning.
-      const gone = windows.other ? null : elapsed(w.resetsAt, WINDOW_MS[key], now);
-      const level = usageLevel(w.used, gone);
-      const stale = windows.stale[key];
+      const { gone, color } = this.windowPaint(t, windows, key, now);
       const arc = arcPath(geo, geo[key], w.used / 100);
-      const color = Background.solid(stale ? t.dim : levelColor(t, level, t.accent));
-      if (arc) box.child(paint(arc, key === "wk" && level === "normal" && !stale ? color.opacity(0.55) : color));
+      if (arc) box.child(paint(arc, color));
       if (!rail && gone !== null) box.child(paint(tickPath(geo, geo[key], gone), t.foreground));
     }
+    if (rail && (windows.h5 || windows.wk)) return box;
+    return box.child(this.h5Text(t, windows, now).absolute().top(0).left(0).size_full()
+      .text_size(Math.max(9, (11.5 * d) / RING)));
+  }
+
+  // The `style: "bar"` cell, as large as the ring it replaces: the 5 hour percent over both windows.
+  bars(t, windows, now, d) {
+    return v_flex().w(d).h(d).flex_none().justify_center().gap(4)
+      .child(this.h5Text(t, windows, now).text_size(Math.max(9, (11.5 * d) / RING)))
+      .children(["h5", "wk"].map((key) => {
+        const w = windows[key];
+        return this.bar(t, w ? w.used : null, w ? this.windowPaint(t, windows, key, now).color : t.border);
+      }));
+  }
+
+  // Elapsed fraction and fill of one usage window's graphic.
+  windowPaint(t, windows, key, now) {
+    const w = windows[key];
+    const cfg = store.settings;
+    // A monthly or spend limit is not a week long: no tick, no pace warning.
+    const gone = windows.other ? null : elapsed(w.resetsAt, WINDOW_MS[key], now);
+    const level = usageLevel(w.used, gone, cfg);
+    const stale = windows.stale[key];
+    const color = Background.solid(stale ? t.dim : levelColor(t, level, cfg));
+    return { gone, color: key === "wk" && level === "normal" && !stale ? color.opacity(cfg.wkOpacity) : color };
+  }
+
+  h5Text(t, windows, now) {
     const h5 = windows.h5;
-    if (rail && (h5 || windows.wk)) return box;
-    return box.child(h_flex().absolute().top(0).left(0).size_full().items_center().justify_center()
-      .text_size(Math.max(9, (11.5 * d) / RING))
+    const cfg = store.settings;
+    return h_flex().items_center().justify_center()
       .text_color(h5 && !windows.stale.h5
-        ? levelColor(t, usageLevel(h5.used, elapsed(h5.resetsAt, WINDOW_MS.h5, now)), t.foreground) : t.dim)
-      .child(h5 ? percentText(h5.used) : "–"));
+        ? levelColor(t, usageLevel(h5.used, elapsed(h5.resetsAt, WINDOW_MS.h5, now), cfg), cfg, t.foreground) : t.dim)
+      .child(h5 ? percentText(h5.used) : "–");
   }
 
   // What the ring shows. A record without a 5 hour or weekly window puts `other` on the outer ring.
@@ -305,7 +330,7 @@ export default class Monitor extends View {
       const old = data.stale && (h5 || wk ? stale.h5 || stale.wk : true);
       second = line(other ?? `wk ${wk ? percentText(wk.used) : "–"}`,
         (wk ? stale.wk : data.stale || other === null) ? t.dim
-          : wk ? levelColor(t, usageLevel(wk.used, gone), t.muted) : t.muted);
+          : wk ? levelColor(t, usageLevel(wk.used, gone, store.settings), store.settings, t.muted) : t.muted);
       if (!narrow) {
         third = old ? line(ageText(data.measuredAt, now) ?? "stale", t.ansi3)
           : line(other !== null ? " " : `${shortReset(h5?.resetsAt, now) ?? "–"} / ${shortReset(wk?.resetsAt, now) ?? "–"}`, t.dim);
@@ -315,7 +340,7 @@ export default class Monitor extends View {
       if (!narrow) third = line(source.at ? `${Math.floor((now - source.at) / 60000)}m old` : " ", t.dim);
     }
     return v_flex().id(`monitor-${agent}`).flex_1().min_w(0).items_center()
-      .child(this.rings(t, windows, now, d))
+      .child(store.settings.style === "bar" ? this.bars(t, windows, now, d) : this.rings(t, windows, now, d))
       .child(line(!narrow && source.data?.plan ? `${agent} ${source.data.plan}` : agent, t.foreground).mt(2).text_size(13))
       .child(second)
       .when(!narrow, (el) => el.child(third));
@@ -431,7 +456,8 @@ export default class Monitor extends View {
       .children(rows.map(({ label, pct }) => v_flex().w(9).flex_none().items_center().gap(2)
         .child(v_flex().w(5).h(24).rounded(2).overflow_hidden().justify_end().bg(t.border)
           .when(pct !== null, (el) => el.child(
-            div().w_full().flex_none().h(`${pct}%`).bg(levelColor(t, systemLevel(pct), t.accent)))))
+            div().w_full().flex_none().h(`${pct}%`)
+              .bg(levelColor(t, systemLevel(pct, store.settings), store.settings)))))
         .child(div().text_size(9).line_height("11px").text_color(t.dim).child(label[0]))));
   }
 
@@ -491,7 +517,7 @@ export default class Monitor extends View {
       const reset = shortReset(resetsAt, now);
       return this.limit(t, {
         label: alone ? long : `${name} ${short}`, pct: used, gone, stale,
-        color: levelColor(t, usageLevel(used, gone), t.accent),
+        color: levelColor(t, usageLevel(used, gone, store.settings), store.settings),
         note: reset ? `${reset} · ${resetClock(resetsAt, now)}` : "",
       });
     });
@@ -508,7 +534,7 @@ export default class Monitor extends View {
       const { label, used, resetsAt } = data.other;
       const reset = shortReset(resetsAt, now);
       return [this.limit(t, {
-        label, pct: used, stale, color: levelColor(t, usageLevel(used, null), t.accent),
+        label, pct: used, stale, color: levelColor(t, usageLevel(used, null, store.settings), store.settings),
         note: reset ? `${reset} · ${resetClock(resetsAt, now)}` : "",
       })];
     }
@@ -528,7 +554,7 @@ export default class Monitor extends View {
         const stale = !r.source.ok && r.pct !== null;
         return this.limit(t, {
           label: stale ? `${r.label} (stale)` : r.label, pct: r.pct, stale, note: r.value,
-          color: levelColor(t, systemLevel(r.pct), t.accent),
+          color: levelColor(t, systemLevel(r.pct, store.settings), store.settings),
         });
       }));
     const agents = this.agents().map((agent) => {
@@ -557,7 +583,7 @@ export default class Monitor extends View {
     const t = theme();
     if (this.part === "panel") return this.renderPanel(t);
     const width = find(layout(), "sidebar")?.size?.px ?? 268;
-    const size = tier(width);
+    const size = tier(width, store.settings.compact);
     if (size === "rail") return this.part === "system" ? this.railSystem(t) : this.railUsage(t);
     return this.part === "system" ? this.renderSystem(t, size) : this.renderUsage(t, size, width);
   }

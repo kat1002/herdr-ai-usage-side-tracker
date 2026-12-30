@@ -1,13 +1,54 @@
 // Parsing and formatting for the monitor mod. Pure: imported by the mod, the collector (node) and the tests.
 
+// User settings (settings.json). Colors are "#rrggbb" or a theme token name.
+export const DEFAULT_SETTINGS = {
+  colors: { normal: "accent", warning: "ansi3", critical: "ansi1" },
+  wkOpacity: 0.55,
+  thresholds: { sysWarn: 85, sysCrit: 95, usageCrit: 90, usageWarnNull: 70, usageWarnMin: 50, usageAhead: 10 },
+  style: "ring",
+  compact: null,
+};
+
+const THEME_TOKENS = new Set([
+  "accent", "foreground", "background", "muted", "dim", "border", "surface", "hover",
+  ...Array.from({ length: 16 }, (_, i) => `ansi${i}`),
+]);
+
+// Anything missing or invalid keeps its default; numbers out of range are clamped.
+export function sanitizeSettings(raw) {
+  const d = DEFAULT_SETTINGS;
+  const number = (v, fallback, max) => (typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(0, v)) : fallback);
+  const color = (v, fallback) => (THEME_TOKENS.has(v) || /^#[0-9a-f]{6}$/i.test(v) ? v : fallback);
+  return {
+    colors: Object.fromEntries(Object.entries(d.colors).map(([key, v]) => [key, color(raw?.colors?.[key], v)])),
+    wkOpacity: number(raw?.wkOpacity, d.wkOpacity, 1),
+    thresholds: Object.fromEntries(
+      Object.entries(d.thresholds).map(([key, v]) => [key, number(raw?.thresholds?.[key], v, 100)])),
+    style: raw?.style === "bar" ? "bar" : d.style,
+    compact: raw?.compact === "narrow" || raw?.compact === "rail" ? raw.compact : d.compact,
+  };
+}
+
 // System meters.
-export const systemLevel = (pct) => (pct >= 95 ? "critical" : pct >= 85 ? "warning" : "normal");
+// Safe as a `map` callback: an index is not settings.
+export const systemLevel = (pct, settings) => {
+  const th = settings?.thresholds ?? DEFAULT_SETTINGS.thresholds;
+  return pct >= th.sysCrit ? "critical" : pct >= th.sysWarn ? "warning" : "normal";
+};
 
 // A usage window: red near the limit, yellow when spending runs ahead of the clock.
-export function usageLevel(used, elapsedFraction) {
-  if (used >= 90) return "critical";
-  const ahead = elapsedFraction === null ? used >= 70 : used >= 50 && used - elapsedFraction * 100 > 10;
+export function usageLevel(used, elapsedFraction, { thresholds: th } = DEFAULT_SETTINGS) {
+  if (used >= th.usageCrit) return "critical";
+  const ahead = elapsedFraction === null ? used >= th.usageWarnNull
+    : used >= th.usageWarnMin && used - elapsedFraction * 100 > th.usageAhead;
   return ahead ? "warning" : "normal";
+}
+
+// The color of a level. `text` replaces the normal color where a number is drawn, not a graphic.
+export function levelColor(t, level, { colors } = DEFAULT_SETTINGS, text = null) {
+  if (level === "normal" && text !== null) return text;
+  const value = colors[level];
+  return value.startsWith("#") ? value : t[value] ?? t[DEFAULT_SETTINGS.colors[level]];
 }
 
 export const WINDOW_MS = { h5: 5 * 3600000, wk: 7 * 86400000 };
@@ -19,7 +60,9 @@ export function elapsed(resetsAt, windowMs, now) {
 }
 
 // The sidebar mods go compact under 160 px; under 200 px three full rings no longer fit.
-export const tier = (width) => (width >= 200 ? "full" : width >= 160 ? "narrow" : "rail");
+// `compact` forces a smaller tier; a folded sidebar stays a rail.
+export const tier = (width, compact = null) =>
+  (width < 160 || compact === "rail" ? "rail" : compact === "narrow" || width < 200 ? "narrow" : "full");
 
 const RING = 66;
 // Three rings share the sidebar with a small gap between them.
@@ -131,7 +174,8 @@ export function parseOmpClaude(text, account, now) {
   return record && !record.stale ? record : null;
 }
 
-// `agy usage`: tab separated group, window, REMAINING percent, reset time.
+// `agy usage`: tab separated group, window, REMAINING percent, reset time. The ring tracks Gemini, so
+// every other pool is `scoped`.
 export function parseAgy(text) {
   const pools = [];
   for (const line of String(text ?? "").split("\n")) {
@@ -141,6 +185,7 @@ export function parseAgy(text) {
     if (!group || !key || !match) continue;
     addWindow(pools, group.replace(/\s+models$/i, ""), key, 100 - Number(match[1]), reset);
   }
+  for (const pool of pools) if (pool.name !== "Gemini") pool.scoped = true;
   return pools.length ? { pools } : null;
 }
 
@@ -210,7 +255,9 @@ export function mergePools(recordPools, extraPools) {
   let pools = recordPools ?? [];
   for (const extra of extraPools ?? []) {
     if (extra.name === "Gemini") continue;
-    pools = [...pools.filter((p) => poolName(p.name) !== poolName(extra.name)), { ...extra, live: true }];
+    const same = (p) => poolName(p.name) === poolName(extra.name);
+    const scoped = pools.some((p) => same(p) && p.scoped);
+    pools = [...pools.filter((p) => !same(p)), { ...extra, ...(scoped && { scoped }), live: true }];
   }
   return pools;
 }

@@ -1,11 +1,11 @@
-// node collect.mjs system|<provider id>|agy-extra|omarchy|providers [--refresh], or add|remove <id>:
+// node collect.mjs system|settings|<provider id>|agy-extra|omarchy|providers [--refresh], or add|remove <id>:
 // prints one JSON object. Never prints command output or errors as they are: they can name the signed-in account.
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { parseGpu, parseJson, parseRecord, weekTokens } from "./logic.js";
-import { PROVIDERS, claudeUsage, onPath, provider, readAdded, readText, setAdded, sh } from "./providers.mjs";
+import { parseGpu, parseJson, parseRecord, sanitizeSettings, weekTokens } from "./logic.js";
+import { PROVIDERS, claudeUsage, onPath, provider, readAdded, readText, setAdded, sh, stateDir } from "./providers.mjs";
 import { weekTokensLocal } from "./tokens.mjs";
 
 // Omarchy's usage records, one <id>.json per agent. Absent on machines without Omarchy.
@@ -14,6 +14,13 @@ const recordFile = (id) => path.join(RECORDS, `${id}.json`);
 // Older than this, Omarchy's own timer is not running.
 const RECORD_MAX_AGE_MS = 20 * 60000;
 
+// The user's settings.json over the defaults. Editors on Windows may prepend a byte order mark.
+async function settings() {
+  const text = await readText(path.join(stateDir(), "settings.json"));
+  return sanitizeSettings(parseJson(text?.replace(/^\uFEFF/, "")));
+}
+
+// Carries the settings too, so the mod needs no second process to follow them.
 async function system() {
   let busy = 0, total = 0;
   for (const { times } of os.cpus()) {
@@ -22,7 +29,10 @@ async function system() {
     busy += all - times.idle;
   }
   const gpu = await sh("nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader,nounits", 4000);
-  return { cpu: { busy, total }, ram: { total: os.totalmem(), free: os.freemem() }, gpu: parseGpu(gpu) };
+  return {
+    cpu: { busy, total }, ram: { total: os.totalmem(), free: os.freemem() }, gpu: parseGpu(gpu),
+    settings: await settings(),
+  };
 }
 
 // A provider's record, updated first when asked or too old; null without a usable one.
@@ -100,6 +110,7 @@ const refresh = arg === "--refresh";
 const read = () => entry.read({ refresh, now: Date.now() });
 let collect = null;
 if (mode === "system") collect = system;
+else if (mode === "settings") collect = settings;
 else if (mode === "agy-extra") collect = agyExtra;
 else if (mode === "omarchy") collect = omarchy;
 else if (mode === "providers") collect = providers;

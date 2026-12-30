@@ -1,10 +1,51 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  ageText, applyResult, arcEnds, cpuPercent, elapsed, emptySource, mergePools, otherText, parseAgy, parseGpu, parseJson, parseOmp,
-  parseRecord, pickWindow, poolName, resetClock, ringGeometry, ringSize, shortReset, systemLevel, systemTip, tier, tokenText,
-  unusedPool, usageLevel, usageTip, weekTokens, WINDOW_MS,
+  ageText, applyResult, arcEnds, cpuPercent, DEFAULT_SETTINGS, elapsed, emptySource, levelColor, mergePools, otherText,
+  parseAgy, parseGpu, parseJson, parseOmp, parseRecord, pickWindow, poolName, resetClock, ringGeometry, ringSize,
+  sanitizeSettings, shortReset, systemLevel, systemTip, tier, tokenText, unusedPool, usageLevel, usageTip, weekTokens,
+  WINDOW_MS,
 } from "../mods/monitor/logic.js";
+
+test("settings keep what is valid, clamp numbers and default the rest", () => {
+  for (const none of [null, undefined, [], "x", {}]) assert.deepEqual(sanitizeSettings(none), DEFAULT_SETTINGS);
+  const cfg = sanitizeSettings({
+    colors: { normal: "#A0b1C2", warning: "ansi5", critical: "red" },
+    wkOpacity: 3,
+    thresholds: { sysWarn: -5, sysCrit: 250, usageCrit: "80", usageAhead: 25 },
+    style: "bar",
+    compact: "wide",
+  });
+  assert.deepEqual(cfg, {
+    colors: { normal: "#A0b1C2", warning: "ansi5", critical: "ansi1" },
+    wkOpacity: 1,
+    thresholds: { ...DEFAULT_SETTINGS.thresholds, sysWarn: 0, sysCrit: 100, usageAhead: 25 },
+    style: "bar",
+    compact: null,
+  });
+  for (const bad of ["#fff", "#12345g", "constructor"]) {
+    assert.equal(sanitizeSettings({ colors: { normal: bad } }).colors.normal, "accent");
+  }
+});
+
+test("settings move the levels, the colors and the tier", () => {
+  const cfg = sanitizeSettings({
+    colors: { normal: "#010203", warning: "ansi5" },
+    thresholds: { sysWarn: 50, sysCrit: 60, usageCrit: 40, usageWarnNull: 20, usageWarnMin: 10, usageAhead: 0 },
+  });
+  assert.deepEqual([49, 50, 60].map((p) => systemLevel(p, cfg)), ["normal", "warning", "critical"]);
+  assert.deepEqual(
+    [usageLevel(40, null, cfg), usageLevel(20, null, cfg), usageLevel(19, null, cfg), usageLevel(30, 0.2, cfg)],
+    ["critical", "warning", "normal", "warning"]);
+  const t = { accent: "A", ansi1: "R", ansi3: "Y", ansi5: "M" };
+  assert.deepEqual(["normal", "warning", "critical"].map((l) => levelColor(t, l)), ["A", "Y", "R"]);
+  assert.deepEqual(["normal", "warning", "critical"].map((l) => levelColor(t, l, cfg)), ["#010203", "M", "R"]);
+  // A number keeps its own color while normal.
+  assert.equal(levelColor(t, "normal", cfg, "text"), "text");
+  assert.equal(levelColor(t, "warning", cfg, "text"), "M");
+  assert.deepEqual([tier(268, "narrow"), tier(268, "rail"), tier(170, "rail"), tier(100, "narrow")],
+    ["narrow", "rail", "rail", "rail"]);
+});
 
 const AGY = [
   "Gemini Models\tWeekly Limit Remaining\t49%\t2030-01-02T00:00:00Z",
@@ -13,16 +54,34 @@ const AGY = [
   "Claude and GPT models\tFive Hour Limit Remaining\t20%\t",
 ].join("\r\n");
 
-test("agy remaining becomes used, and the highest pool wins per window with its own reset", () => {
+test("agy remaining becomes used, and only Gemini reaches the ring", () => {
   const { pools } = parseAgy(AGY);
   assert.deepEqual(pools.map((p) => [p.name, p.h5.used, p.wk.used]), [["Gemini", 6, 51], ["Claude and GPT", 80, 0]]);
   assert.equal(pools[1].wk.resetsAt, null);
-  // Claude/GPT has the higher 5h use and no reset: Gemini's reset must not be borrowed.
-  assert.deepEqual(pickWindow(pools, "h5"), { used: 80, resetsAt: null });
+  // Claude/GPT has the higher 5h use: it still stays off the ring.
+  assert.deepEqual(pickWindow(pools, "h5"), { used: 6, resetsAt: "2030-01-01T05:00:00Z" });
   assert.deepEqual(pickWindow(pools, "wk"), { used: 51, resetsAt: "2030-01-02T00:00:00Z" });
   assert.deepEqual(pools.map((p) => [poolName(p.name), unusedPool(p)]), [["Gemini", false], ["Claude/GPT", false]]);
   assert.equal(unusedPool({ h5: { used: 0, resetsAt: null }, wk: { used: 0, resetsAt: null } }), true);
   assert.equal(unusedPool({ h5: { used: 0, resetsAt: 5 }, wk: null }), false);
+});
+
+test("a nearly spent Claude/GPT week does not take the ring from Gemini", () => {
+  const { pools } = parseAgy([
+    "Gemini Models\tWeekly Limit Remaining\t69%\t2030-01-02T00:00:00Z",
+    "Claude and GPT models\tWeekly Limit Remaining\t7%\t2030-01-03T00:00:00Z",
+  ].join("\n"));
+  assert.deepEqual(pools.map((p) => [p.name, p.wk.used, !!p.scoped]), [["Gemini", 31, false], ["Claude and GPT", 93, true]]);
+  assert.deepEqual(pickWindow(pools, "wk"), { used: 31, resetsAt: "2030-01-02T00:00:00Z" });
+});
+
+test("other providers' pools all stay in the ring, the highest winning with its own reset", () => {
+  const limit = (provider, usedFraction, resetsAt) =>
+    ({ provider, limits: [{ window: { durationMs: 18000000, resetsAt }, amount: { usedFraction } }] });
+  const { pools } = parseOmp(JSON.stringify({ reports: [limit("anthropic", 0.2, 1000), limit("openai-codex", 0.8)] }));
+  assert.deepEqual(pools.map((p) => !!p.scoped), [false, false]);
+  // The winner has no reset: the other pool's reset must not be borrowed.
+  assert.deepEqual(pickWindow(pools, "h5"), { used: 80, resetsAt: null });
 });
 
 test("the omp parser keeps only windows, never account fields", () => {
@@ -105,7 +164,10 @@ test("a model-scoped window stays out of the ring and gives way to the live pool
   const extra = parseAgy(AGY).pools;
   const merged = mergePools(pools, extra);
   assert.deepEqual(merged.map((p) => [p.name, p.wk.used, !!p.live]), [["Gemini", 30, false], ["Claude and GPT", 0, true]]);
-  assert.equal(pickWindow(merged, "h5").used, 80);
+  assert.equal(merged[1].scoped, true);
+  assert.equal(pickWindow(merged, "h5"), null);
+  // The record's `scoped` survives an extra pool that lacks the flag.
+  assert.equal(mergePools(pools, [{ name: "Claude and GPT", h5: null, wk: { used: 99, resetsAt: null } }])[1].scoped, true);
   assert.deepEqual(mergePools(pools.slice(0, 1), extra).map((p) => p.name), ["Gemini", "Claude and GPT"]);
   for (const none of [null, []]) assert.deepEqual(mergePools(pools, none), pools);
 });

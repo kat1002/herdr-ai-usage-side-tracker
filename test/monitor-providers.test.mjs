@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { claudeUsage, provider, stateDir } from "../mods/monitor/providers.mjs";
+import { DEFAULT_SETTINGS } from "../mods/monitor/logic.js";
 
 const MOD = fileURLToPath(new URL("../mods/monitor/", import.meta.url));
 const TOKEN = "sk-ant-oat01-SECRET";
@@ -17,6 +18,25 @@ const temp = (t) => {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 };
+
+test("settings come from the state dir, with defaults for a missing or broken file", (t) => {
+  const dir = temp(t);
+  const read = () => {
+    const env = { ...process.env, XDG_STATE_HOME: dir };
+    const run = spawnSync(process.execPath, [path.join(MOD, "collect.mjs"), "settings"], { env, encoding: "utf8" });
+    assert.equal(run.status, 0);
+    return JSON.parse(run.stdout);
+  };
+  assert.deepEqual(read(), DEFAULT_SETTINGS);
+  const file = path.join(dir, "herdr-monitor", "settings.json");
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, "{ not json");
+  assert.deepEqual(read(), DEFAULT_SETTINGS);
+  writeFileSync(file, `\uFEFF${JSON.stringify({ style: "bar", thresholds: { sysCrit: 500 } })}`);
+  assert.deepEqual(read(), {
+    ...DEFAULT_SETTINGS, style: "bar", thresholds: { ...DEFAULT_SETTINGS.thresholds, sysCrit: 100 },
+  });
+});
 
 // A signed-in Claude Code and an empty state dir; `fetch` answers with `reply` and records its calls.
 function claude(t, login = {}, profile = {}) {
